@@ -1,0 +1,4 @@
+temporal: temporal server start-dev --namespace chess-coach --db-filename temporal.db --log-format pretty
+worker:   go run ./cmd/worker
+server:   go run ./cmd/server
+web:      npm --prefix web run dev

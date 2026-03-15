@@ -1,0 +1,21 @@
+stockfish:
+  path: stockfish
+  depth: 15
+  multi_pv: 5
+  threads: 2
+  hash_mb: 128
+
+temporal:
+  address: localhost:7233
+  namespace: chess-coach
+  task_queue: chess-coach
+
+api:
+  address: ":8080"
+
+database:
+  path: chess.db
+
+claude:
+  model: sonnet
+  max_turns: 10
