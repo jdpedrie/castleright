@@ -339,20 +339,15 @@ func (e *Engine) addTieredCandidates(pos *chess.Position, analysis *model.Stockf
 	}
 }
 
-// CategorizeMoveQuality classifies a move based on eval change.
-// Positive evalDelta means the moving side improved their position (good).
-// Negative evalDelta means the moving side worsened their position (bad).
-func CategorizeMoveQuality(evalDelta float64) string {
-	if evalDelta >= 0 {
-		return "good"
-	}
-	loss := -evalDelta
+// CategorizeMoveQuality classifies a move based on centipawn loss (>= 0).
+// 0 = perfect move, higher = worse.
+func CategorizeMoveQuality(cpLoss float64) string {
 	switch {
-	case loss >= 3.0:
+	case cpLoss >= 3.0:
 		return "blunder"
-	case loss >= 1.0:
+	case cpLoss >= 1.0:
 		return "mistake"
-	case loss >= 0.5:
+	case cpLoss >= 0.5:
 		return "inaccuracy"
 	default:
 		return "good"
@@ -385,12 +380,31 @@ func FormatEval(eval float64, isMate bool, mateIn int) string {
 	return fmt.Sprintf("%s%.2f", sign, eval)
 }
 
-// EstimateRating estimates a player rating from average centipawn loss.
-func EstimateRating(avgCPL float64) int {
-	if avgCPL <= 0 {
+// EstimateRating estimates a player rating from average centipawn loss and
+// average position quality. avgCPL measures per-move precision; avgEvalLoss
+// measures how bad the positions were that the player created (0 = even,
+// higher = worse). Blending both compensates for CPL's blind spot in
+// lopsided games where all moves are equally bad.
+func EstimateRating(avgCPL float64, avgEvalLoss float64) int {
+	if avgCPL <= 0 && avgEvalLoss <= 0 {
 		return 2800
 	}
-	rating := int(2800 - (avgCPL * 20))
+	// CPL component: per-move precision.
+	cplRating := 2800.0 - (avgCPL * 25)
+
+	// Position quality component: how bad were the positions the player created?
+	// avgEvalLoss of 0 = perfectly even, 5.0 = losing by 5 pawns on average.
+	evalRating := 2800.0 - (avgEvalLoss * 500)
+
+	// Use the worse of the two — prevents a lopsided game from hiding behind
+	// low CPL, and prevents a tight game with one blunder from hiding behind
+	// good position averages.
+	r := cplRating
+	if evalRating < r {
+		r = evalRating
+	}
+
+	rating := int(r)
 	if rating < 400 {
 		return 400
 	}

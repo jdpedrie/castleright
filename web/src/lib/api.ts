@@ -213,5 +213,8 @@ export function connectGameStream(
       // ignore parse errors
     }
   };
+  ws.onerror = () => {
+    // Suppress — cleanup-triggered errors are expected.
+  };
   return ws;
 }

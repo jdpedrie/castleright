@@ -49,17 +49,19 @@ type CommentaryResult struct {
 
 // CommentaryParams holds verified game state for commentary generation.
 type CommentaryParams struct {
-	PlayerMoveSAN   string
-	OpponentMoveSAN string
-	PositionStatus  string // "Check", "Checkmate", "Game continues", or game result
-	GameOver        bool
-	GameResult      string
-	FEN             string
-	Eval            float64
-	EvalFormatted   string
-	Material        string
-	MoveNumber      int
-	GamePhase       string
+	PlayerMoveSAN        string
+	OpponentMoveSAN      string
+	PositionStatus       string // "Check", "Checkmate", "Game continues", or game result
+	GameOver             bool
+	GameResult           string
+	FEN                  string
+	Eval                 float64
+	EvalFormatted        string
+	Material             string
+	MoveNumber           int
+	GamePhase            string
+	BestMoveBeforePlayer string // Stockfish best move at position before the player moved
+	PlayerMoveAssessment string // Claude's brief assessment of the player's move quality
 }
 
 // MenuResult is Claude's response when generating the coaching menu.
@@ -335,6 +337,18 @@ func (c *Coach) GenerateCommentary(ctx context.Context, sessionID string, params
 		statusLine = "The game continues."
 	}
 
+	// Build optional move quality context.
+	var moveQualitySection string
+	if params.BestMoveBeforePlayer != "" || params.PlayerMoveAssessment != "" {
+		moveQualitySection = "\nStudent's move quality:\n"
+		if params.BestMoveBeforePlayer != "" {
+			moveQualitySection += fmt.Sprintf("- Best move in that position was: %s\n", params.BestMoveBeforePlayer)
+		}
+		if params.PlayerMoveAssessment != "" {
+			moveQualitySection += fmt.Sprintf("- Assessment: %s\n", params.PlayerMoveAssessment)
+		}
+	}
+
 	prompt := fmt.Sprintf(`Moves played:
 - Student: %s
 - You: %s
@@ -346,11 +360,15 @@ Game phase: %s
 Material: %s
 Eval: %s (raw: %.2f)
 Status: %s
-
+%s
 Now provide coaching commentary for this move pair. Respond with JSON:
 {"public_commentary":"<shown to student — 1-3 sentences>","private_commentary":"<internal coaching notes — observations about student's play, patterns, your reasoning>"}
 
-IMPORTANT: The status line above is authoritative. If it says "The game continues" or "Check", do NOT claim checkmate. Only reference checkmate if the status says "GAME OVER" with checkmate.`,
+IMPORTANT guidelines:
+- The status line above is authoritative. If it says "The game continues" or "Check", do NOT claim checkmate. Only reference checkmate if the status says "GAME OVER" with checkmate.
+- If the student's move left pieces undefended or missed a major threat, mention it in the public commentary so they can learn from it.
+- If the best move was significantly different from what the student played (e.g., the student missed a capture, left a piece hanging, or ignored a tactic), point this out constructively.
+- NEVER suggest the student resign, offer a draw, or end the game early. Even in lost positions, encourage them to play on — every position is a learning opportunity.`,
 		params.PlayerMoveSAN,
 		params.OpponentMoveSAN,
 		params.FEN,
@@ -360,6 +378,7 @@ IMPORTANT: The status line above is authoritative. If it says "The game continue
 		params.EvalFormatted,
 		params.Eval,
 		statusLine,
+		moveQualitySection,
 	)
 
 	if retryNote != "" {
@@ -410,7 +429,9 @@ func (c *Coach) Chat(ctx context.Context, sessionID string, message string, move
 
 	prompt := fmt.Sprintf(`The student says: "%s"
 %s
-Respond in plain text (no JSON).`, message, gameCtx)
+Respond in plain text (no JSON).
+IMPORTANT: Your assessment of the position MUST be consistent with the Stockfish eval above. If the eval is +4.0 or higher, White is winning decisively — do NOT describe the position as "equal", "roughly balanced", or "both sides have chances." If the eval is -4.0 or lower, Black is winning decisively. Be honest about who is ahead and by how much.
+Never suggest the student resign, offer a draw, or end the game early.`, message, gameCtx)
 
 	result, err := c.runClaude(ctx, "", prompt, sessionID)
 	if err != nil {

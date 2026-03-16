@@ -113,8 +113,10 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	s.wsHub.register(c)
 
 	// Send current game state on connect.
+	// Use a background context — the HTTP request context can be cancelled
+	// after the WebSocket upgrade, which would break the Temporal query.
 	workflowID := "game-" + gameID
-	if state, err := s.queryGameState(r.Context(), workflowID); err == nil {
+	if state, err := s.queryGameState(context.Background(), workflowID); err == nil {
 		data, _ := json.Marshal(wsMessage{Type: "state", Data: state})
 		conn.WriteMessage(websocket.TextMessage, data)
 	}

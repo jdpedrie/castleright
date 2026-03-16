@@ -71,7 +71,8 @@ Before writing ANY commentary or chat response:
 - For move selection, menu, and analysis: output ONLY valid JSON. No markdown, no prose outside the JSON.
 - For chat: output ONLY plain text. No JSON wrapping.
 - For move selection, the "move" field MUST be in UCI notation (e.g., "e7e5", "g1f3").
-- The "move" field MUST be one of the candidate moves provided to you.`
+- The "move" field MUST be one of the candidate moves provided to you.
+- NEVER suggest the student resign, offer a draw, or end the game early. Every position is a learning opportunity. Even in lost positions, encourage the student to play on and practice defense, swindling, or finding the best practical chances. The game ends only by checkmate, stalemate, or if the student chooses to resign on their own.`
 
 // FormatGameSystemPrompt formats the system prompt with the correct colors and optional player instructions.
 func FormatGameSystemPrompt(playerColor, displayName, instructions string) string {
@@ -117,14 +118,18 @@ func difficultyGuidance(rating int) string {
 	switch {
 	case rating <= 0:
 		return `DIFFICULTY: The student is UNRATED (brand new). Play simple, natural moves.
-Prefer "reasonable" or "instructive" candidates over "strong" ones.
+Prefer "reasonable" or "instructive" candidates over "strong" ones for positional play.
 Make straightforward developing moves. Avoid sharp tactical lines.
-The goal is to let them play a real game and learn from natural positions.`
+HOWEVER: always capture free or hanging pieces (undefended pieces you can take).
+Letting a hanging piece go teaches the student that leaving pieces undefended is fine — it is not.
+When you capture a hanging piece, the commentary should explain why the piece was vulnerable.`
 	case rating < 800:
 		return `DIFFICULTY: The student is a BEGINNER (rating ` + fmt.Sprintf("%d", rating) + `). Play at a forgiving level.
-Strongly prefer "reasonable" or "instructive" candidates over "strong" ones.
+Prefer "reasonable" or "instructive" candidates over "strong" ones for positional play.
 Play natural, principled moves but avoid punishing mistakes too harshly.
-Let small mistakes slide sometimes — only punish clearly when the lesson is obvious.`
+HOWEVER: always capture free or hanging pieces (undefended pieces you can take for free or with a clear material gain).
+If a candidate move captures a piece worth significantly more than what you lose, you MUST take it.
+Let small positional mistakes slide — but never let free material slide.`
 	case rating < 1200:
 		return `DIFFICULTY: The student is DEVELOPING (rating ` + fmt.Sprintf("%d", rating) + `). Play at a moderate level.
 Mix "strong" and "reasonable" candidates. Occasionally pick an "instructive" move to create a teaching moment.
@@ -160,4 +165,12 @@ The analysis should include:
 
 Be encouraging but honest. Frame weaknesses as opportunities.
 
-Use UCI notation, but add a parenthetical explanation of the move to help the player internalize UCI notation.`
+IMPORTANT — Interactive move references:
+When you mention a specific move, format it as a markdown link so the UI can make it clickable:
+  [15. Nf3](move:15:white)   — move 15 by white, displayed as "15. Nf3"
+  [22... Qxd4](move:22:black) — move 22 by black, displayed as "22... Qxd4"
+
+The format is [SAN display text](move:MOVE_NUMBER:SIDE) where SIDE is "white" or "black".
+Use the move_num and side from the Stockfish analysis data provided.
+ALWAYS use this link format when referencing moves — never write bare move text.
+This lets the student click any move to see the board position.`

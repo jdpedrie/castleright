@@ -2,9 +2,9 @@ import { useState, useRef, useEffect } from "react";
 import Markdown from "react-markdown";
 
 export type TimelineEntry =
-  | { type: "move"; moveNum: number; side: "white" | "black"; san: string }
-  | { type: "commentary"; text: string }
-  | { type: "chat"; role: "player" | "coach"; content: string };
+  | { type: "move"; moveNum: number; side: "white" | "black"; san: string; fen?: string }
+  | { type: "commentary"; text: string; fen?: string }
+  | { type: "chat"; role: "player" | "coach"; content: string; fen?: string };
 
 interface Props {
   entries: TimelineEntry[];
@@ -12,6 +12,8 @@ interface Props {
   chatDisabled?: boolean;
   thinking?: boolean;
   thinkingStep?: string;
+  onEntryClick?: (fen: string) => void;
+  activeHistoryFen?: string | null;
 }
 
 type Filter = "moves" | "commentary" | "chat";
@@ -22,7 +24,7 @@ const STEP_LABELS: Record<string, string> = {
   commenting: "Writing commentary",
 };
 
-export default function GameTimeline({ entries, onSendChat, chatDisabled, thinking, thinkingStep }: Props) {
+export default function GameTimeline({ entries, onSendChat, chatDisabled, thinking, thinkingStep, onEntryClick, activeHistoryFen }: Props) {
   const [filters, setFilters] = useState<Set<Filter>>(
     new Set(["moves", "commentary", "chat"]),
   );
@@ -92,9 +94,17 @@ export default function GameTimeline({ entries, onSendChat, chatDisabled, thinki
           <div className="timeline-empty">Make your first move to begin.</div>
         )}
         {filtered.map(({ entry, idx }) => {
+          const isClickable = !!entry.fen && !!onEntryClick;
+          const isActive = !!entry.fen && entry.fen === activeHistoryFen;
+          const wrapClass = [
+            isClickable ? "timeline-entry-clickable" : "",
+            isActive ? "timeline-entry-active" : "",
+          ].filter(Boolean).join(" ") || undefined;
+          const handleClick = isClickable ? () => onEntryClick!(entry.fen!) : undefined;
+
           if (entry.type === "move") {
             return (
-              <div key={idx} className="tl-move">
+              <div key={idx} className={wrapClass ? `tl-move ${wrapClass}` : "tl-move"} onClick={handleClick}>
                 <span className="tl-move-num">
                   {entry.side === "white" ? `${entry.moveNum}.` : `${entry.moveNum}...`}
                 </span>
@@ -105,12 +115,14 @@ export default function GameTimeline({ entries, onSendChat, chatDisabled, thinki
           if (entry.type === "commentary") {
             const isLatest = idx === lastCommentaryIdx;
             return (
-              <CommentaryEntry key={idx} text={entry.text} defaultOpen={isLatest} />
+              <div key={idx} className={wrapClass} onClick={handleClick}>
+                <CommentaryEntry text={entry.text} defaultOpen={isLatest} />
+              </div>
             );
           }
           if (entry.type === "chat") {
             return (
-              <div key={idx} className={`tl-chat ${entry.role}`}>
+              <div key={idx} className={wrapClass ? `tl-chat ${entry.role} ${wrapClass}` : `tl-chat ${entry.role}`} onClick={handleClick}>
                 <span className="tl-chat-label">
                   {entry.role === "player" ? "You" : "Coach"}
                 </span>

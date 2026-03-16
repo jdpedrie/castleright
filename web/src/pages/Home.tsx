@@ -42,6 +42,10 @@ function pct(v: number): string {
   return v > 0 ? `${(v * 100).toFixed(0)}%` : "—";
 }
 
+function pct100(v: number): string {
+  return v > 0 ? `${v.toFixed(0)}%` : "—";
+}
+
 function StatCard({ value, label }: { value: string; label: string }) {
   return (
     <div className="card stat-card">
@@ -159,12 +163,12 @@ export default function Home() {
             <div className="stat-grid">
               <StatCard value={pct(profile.stats.win_rate)} label="Win Rate" />
               <StatCard value={pct(profile.stats.draw_rate)} label="Draw Rate" />
-              <StatCard value={pct(profile.stats.avg_accuracy)} label="Accuracy" />
+              <StatCard value={pct100(profile.stats.avg_accuracy)} label="Accuracy" />
               <StatCard value={profile.stats.avg_centipawn_loss > 0 ? profile.stats.avg_centipawn_loss.toFixed(0) : "—"} label="Avg CPL" />
               <StatCard value={profile.stats.blunder_rate > 0 ? profile.stats.blunder_rate.toFixed(1) : "—"} label="Blunders/Game" />
-              <StatCard value={pct(profile.stats.opening_accuracy)} label="Opening" />
-              <StatCard value={pct(profile.stats.middlegame_accuracy)} label="Middlegame" />
-              <StatCard value={pct(profile.stats.endgame_accuracy)} label="Endgame" />
+              <StatCard value={pct100(profile.stats.opening_accuracy)} label="Opening" />
+              <StatCard value={pct100(profile.stats.middlegame_accuracy)} label="Middlegame" />
+              <StatCard value={pct100(profile.stats.endgame_accuracy)} label="Endgame" />
               <StatCard value={profile.stats.missed_tactics_rate > 0 ? profile.stats.missed_tactics_rate.toFixed(1) : "—"} label="Missed Tactics" />
             </div>
           </div>

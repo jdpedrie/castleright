@@ -271,6 +271,44 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
+/* ---- Promotion Picker ---- */
+.promotion-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+  border-radius: var(--radius-sm);
+}
+.promotion-picker {
+  display: flex;
+  gap: 4px;
+  background: var(--surface);
+  padding: 6px;
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-lg);
+}
+.promotion-piece {
+  background: var(--bg);
+  border: 2px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 4px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 0.15s, background 0.15s;
+}
+.promotion-piece:hover {
+  border-color: var(--accent);
+  background: var(--surface-hover);
+}
+.promotion-piece img {
+  display: block;
+}
+
 /* ---- Side Panel ---- */
 .side-panel {
   display: flex;
@@ -339,6 +377,49 @@
   padding: 1.5rem 0;
   text-align: center;
   font-size: 0.85rem;
+}
+
+/* ---- Timeline entry interactivity ---- */
+.timeline-entry-clickable {
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  transition: background 0.15s;
+}
+.timeline-entry-clickable:hover {
+  background: var(--surface-2);
+}
+.timeline-entry-active {
+  background: rgba(96, 165, 250, 0.12);
+  border-left: 3px solid var(--accent);
+}
+.timeline-entry-active:hover {
+  background: rgba(96, 165, 250, 0.18);
+}
+
+/* ---- History resume bar ---- */
+.history-resume-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  padding: 0.5rem 1rem;
+  background: var(--accent);
+  color: #fff;
+  border-radius: var(--radius);
+  font-size: 0.85rem;
+  font-weight: 500;
+  flex-shrink: 0;
+  margin-bottom: 0.75rem;
+}
+.history-resume-bar .btn {
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  padding: 0.25rem 0.75rem;
+  font-size: 0.8rem;
+}
+.history-resume-bar .btn:hover {
+  background: rgba(255, 255, 255, 0.35);
 }
 
 /* ---- Captured pieces ---- */
@@ -835,9 +916,100 @@
 .key-moment-category.brilliant { color: var(--success); }
 .key-moment-category.mistake { color: var(--warning); }
 .key-moment-category.inaccuracy { color: var(--warning); }
+.key-moment-header-clickable {
+  cursor: pointer;
+}
+.key-moment-header-clickable:hover {
+  opacity: 0.8;
+}
 .key-moment-detail {
   color: var(--text-muted);
   font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Interactive move links ---- */
+.move-link {
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: none;
+  font-weight: 600;
+  border-bottom: 1px dotted var(--accent);
+  transition: opacity 0.15s;
+}
+.move-link:hover {
+  opacity: 0.8;
+}
+
+/* ---- Key moment board display ---- */
+.key-moment-board {
+  margin: 0.75rem 0;
+}
+.key-moment-board-pair {
+  display: flex;
+  gap: 1.5rem;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.key-moment-board-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.key-moment-board-label {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-bottom: 0.35rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+.key-moment-board-container {
+  display: flex;
+  gap: 4px;
+}
+
+/* ---- Move popover (floats near clicked move link) ---- */
+.move-popover-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: rgba(0, 0, 0, 0.3);
+}
+.move-popover {
+  position: fixed;
+  z-index: 1001;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+  max-width: 480px;
+}
+.move-popover-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.75rem;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.move-popover-close {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 1.25rem;
+  cursor: pointer;
+  padding: 0 0.25rem;
+}
+.move-popover-close:hover {
+  color: var(--text-strong);
+}
+.move-popover-eval {
+  text-align: center;
+  margin-top: 0.5rem;
+  font-size: 0.85rem;
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 

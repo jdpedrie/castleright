@@ -8,6 +8,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/jdp/chess/internal/game"
 	"github.com/jdp/chess/internal/model"
 )
 
@@ -145,23 +146,25 @@ type SelectMoveResponse struct {
 
 // GenerateCommentaryInput is the input for the commentary generation activity.
 type GenerateCommentaryInput struct {
-	GameID          string  `json:"game_id"`
-	SessionID       string  `json:"session_id"`
-	PlayerColor     string  `json:"player_color"`
-	Seq             int     `json:"seq"`               // sequence number for the opponent move
-	PlayerMoveSAN   string  `json:"player_move_san"`
-	OpponentMoveUCI string  `json:"opponent_move_uci"`
-	OpponentMoveSAN string  `json:"opponent_move_san"`
-	Reasoning       string  `json:"reasoning"`
-	Eval            float64 `json:"eval"`
-	EvalFormatted   string  `json:"eval_formatted"`
-	FEN             string  `json:"fen"`
-	Material        string  `json:"material"`
-	MoveNumber      int     `json:"move_number"`
-	GamePhase       string  `json:"game_phase"`
-	PositionStatus  string  `json:"position_status"`
-	GameOver        bool    `json:"game_over"`
-	Result          string  `json:"result,omitempty"`
+	GameID              string  `json:"game_id"`
+	SessionID           string  `json:"session_id"`
+	PlayerColor         string  `json:"player_color"`
+	Seq                 int     `json:"seq"`               // sequence number for the opponent move
+	PlayerMoveSAN       string  `json:"player_move_san"`
+	OpponentMoveUCI     string  `json:"opponent_move_uci"`
+	OpponentMoveSAN     string  `json:"opponent_move_san"`
+	Reasoning           string  `json:"reasoning"`
+	Eval                float64 `json:"eval"`
+	EvalFormatted       string  `json:"eval_formatted"`
+	FEN                 string  `json:"fen"`
+	Material            string  `json:"material"`
+	MoveNumber          int     `json:"move_number"`
+	GamePhase           string  `json:"game_phase"`
+	PositionStatus      string  `json:"position_status"`
+	GameOver            bool    `json:"game_over"`
+	Result              string  `json:"result,omitempty"`
+	BestMoveBeforePlayer string `json:"best_move_before_player,omitempty"` // Stockfish best move at the position before the player moved
+	PlayerMoveAssessment string `json:"player_move_assessment,omitempty"`  // Claude's assessment of the player's move
 }
 
 // CommentaryResponse is returned by GenerateCommentary.
@@ -333,8 +336,53 @@ func GameSessionWorkflow(ctx workflow.Context, params GameSessionParams) error {
 	// Register player_move update handler.
 	workflow.SetUpdateHandlerWithOptions(ctx, UpdatePlayerMove,
 		func(ctx workflow.Context, input PlayerMoveInput) (MoveResponse, error) {
-			// Add player's move to state.
-			state.Moves = append(state.Moves, input.MoveUCI)
+			// Validate the move against the Go chess library BEFORE mutating state.
+			// This prevents state corruption if chess.js (frontend) and notnil/chess (backend)
+			// disagree on move legality — without this, an illegal move gets permanently
+			// stuck in state.Moves and corrupts all subsequent activity calls.
+			candidateMoves := append(state.Moves, input.MoveUCI)
+			if _, validErr := game.FromMoves(candidateMoves); validErr != nil {
+				// state.Moves may be corrupted from a previous discrepancy.
+				// Rebuild from the database and retry validation.
+				logger.Warn("move validation failed, attempting DB rebuild",
+					"move", input.MoveUCI,
+					"move_count", len(state.Moves),
+					"error", validErr,
+				)
+
+				rebuildCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+					StartToCloseTimeout: 10 * time.Second,
+					RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 2},
+				})
+				var dbMoves []string
+				if rebuildErr := workflow.ExecuteActivity(rebuildCtx, "RebuildMoveList", state.GameID).Get(ctx, &dbMoves); rebuildErr != nil {
+					return MoveResponse{}, fmt.Errorf("illegal move (DB rebuild also failed): %w", validErr)
+				}
+
+				// Retry with the DB-sourced move list.
+				candidateMoves = append(dbMoves, input.MoveUCI)
+				if _, validErr2 := game.FromMoves(candidateMoves); validErr2 != nil {
+					// Log the FEN so we can reproduce the discrepancy.
+					if pre, preErr := game.FromMoves(dbMoves); preErr == nil {
+						logger.Warn("move rejected after DB rebuild",
+							"move", input.MoveUCI,
+							"fen", pre.FEN(),
+							"legal_moves", pre.LegalMoves(),
+							"move_count", len(dbMoves),
+							"error", validErr2,
+						)
+					}
+					return MoveResponse{}, fmt.Errorf("illegal move: %w", validErr2)
+				}
+
+				logger.Info("DB rebuild recovered corrupted move list",
+					"old_count", len(state.Moves),
+					"db_count", len(dbMoves),
+				)
+			}
+
+			// Move is valid — now safe to mutate state.
+			state.Moves = candidateMoves
 			seq := state.nextSeq() // seq for the player move; opponent gets seq+1
 
 			claudeCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -398,23 +446,25 @@ func GameSessionWorkflow(ctx workflow.Context, params GameSessionParams) error {
 			state.ThinkingStep = "commenting"
 			var commentaryResp CommentaryResponse
 			err = workflow.ExecuteActivity(claudeCtx, "GenerateCommentary", GenerateCommentaryInput{
-				GameID:          state.GameID,
-				SessionID:       state.SessionID,
-				PlayerColor:     state.PlayerColor,
-				Seq:             opponentSeq,
-				PlayerMoveSAN:   selectResp.PlayerMoveSAN,
-				OpponentMoveUCI: selectResp.OpponentMoveUCI,
-				OpponentMoveSAN: selectResp.OpponentMoveSAN,
-				Reasoning:       selectResp.Reasoning,
-				Eval:            selectResp.Eval,
-				EvalFormatted:   selectResp.EvalFormatted,
-				FEN:             selectResp.FEN,
-				Material:        selectResp.Material,
-				MoveNumber:      selectResp.MoveNumber,
-				GamePhase:       selectResp.GamePhase,
-				PositionStatus:  selectResp.PositionStatus,
-				GameOver:        selectResp.GameOver,
-				Result:          selectResp.Result,
+				GameID:               state.GameID,
+				SessionID:            state.SessionID,
+				PlayerColor:          state.PlayerColor,
+				Seq:                  opponentSeq,
+				PlayerMoveSAN:        selectResp.PlayerMoveSAN,
+				OpponentMoveUCI:      selectResp.OpponentMoveUCI,
+				OpponentMoveSAN:      selectResp.OpponentMoveSAN,
+				Reasoning:            selectResp.Reasoning,
+				Eval:                 selectResp.Eval,
+				EvalFormatted:        selectResp.EvalFormatted,
+				FEN:                  selectResp.FEN,
+				Material:             selectResp.Material,
+				MoveNumber:           selectResp.MoveNumber,
+				GamePhase:            selectResp.GamePhase,
+				PositionStatus:       selectResp.PositionStatus,
+				GameOver:             selectResp.GameOver,
+				Result:               selectResp.Result,
+				BestMoveBeforePlayer: analyzeResp.BestMove,
+				PlayerMoveAssessment: analyzeResp.Assessment,
 			}).Get(ctx, &commentaryResp)
 			if err != nil {
 				// Commentary failure is non-fatal — the move was already selected and saved.
@@ -640,8 +690,9 @@ func GameSessionWorkflow(ctx workflow.Context, params GameSessionParams) error {
 
 	// Start post-game analysis as a child workflow (fire-and-forget so parent can complete).
 	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
-		WorkflowID:        fmt.Sprintf("analysis-%s", state.GameID),
-		ParentClosePolicy: enums.PARENT_CLOSE_POLICY_ABANDON,
+		WorkflowID:            fmt.Sprintf("analysis-%s", state.GameID),
+		ParentClosePolicy:     enums.PARENT_CLOSE_POLICY_ABANDON,
+		WorkflowIDReusePolicy: enums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 	})
 
 	childFuture := workflow.ExecuteChildWorkflow(childCtx, PostGameAnalysisWorkflow, PostGameAnalysisInput{
@@ -729,6 +780,7 @@ func PostGameAnalysisWorkflow(ctx workflow.Context, input PostGameAnalysisInput)
 	}
 
 	// Step 4: Update player profile with game stats.
+	logger.Info("starting player profile update", "player_id", input.PlayerID, "estimated_rating", analysisData.EstimatedRating)
 	if err := workflow.ExecuteActivity(quickCtx, "UpdatePlayerProfile", UpdatePlayerProfileInput{
 		PlayerID:        input.PlayerID,
 		GameID:          input.GameID,

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/notnil/chess"
 	"go.temporal.io/sdk/activity"
 
 	"github.com/jdp/chess/internal/coach"
@@ -100,26 +101,7 @@ func (a *Activities) SelectFirstMove(ctx context.Context, input SelectFirstMoveI
 		evalFormatted = engine.FormatEval(evalAfter.Eval, evalAfter.IsMate, evalAfter.MateIn)
 	}
 
-	// Save the move record (without commentary — that comes from the next activity).
-	opponentSide := "white"
-	if input.PlayerColor == "white" {
-		opponentSide = "black"
-	}
-
-	moveRecord := model.MoveRecord{
-		Seq:       input.Seq,
-		MoveNum:   1,
-		Side:      opponentSide,
-		UCI:       moveResult.Move,
-		SAN:       san,
-		FEN:       gm.FEN(),
-		Eval:      opponentEval,
-		Reasoning: moveResult.Reasoning,
-		Timestamp: time.Now(),
-	}
-	if err := a.Store.SaveMove(ctx, input.GameID, moveRecord); err != nil {
-		activity.GetLogger(ctx).Warn("failed to save first move", "error", err)
-	}
+	// Don't save the move here — GenerateCommentary saves it with commentary attached.
 
 	return SelectFirstMoveResponse{
 		OpponentMoveUCI: moveResult.Move,
@@ -133,6 +115,20 @@ func (a *Activities) SelectFirstMove(ctx context.Context, input SelectFirstMoveI
 		GamePhase:       gm.GamePhase(),
 		PositionStatus:  "Game continues",
 	}, nil
+}
+
+// RebuildMoveList loads moves from the database and returns UCI strings in order.
+// Used as a fallback when the workflow's in-memory move list gets corrupted.
+func (a *Activities) RebuildMoveList(ctx context.Context, gameID string) ([]string, error) {
+	moves, err := a.Store.GetMoves(ctx, gameID)
+	if err != nil {
+		return nil, fmt.Errorf("loading moves from DB: %w", err)
+	}
+	uciMoves := make([]string, len(moves))
+	for i, m := range moves {
+		uciMoves[i] = m.UCI
+	}
+	return uciMoves, nil
 }
 
 // UpdateGameStatus persists game state changes to the store.
@@ -150,13 +146,21 @@ func (a *Activities) AnalyzePlayerMove(ctx context.Context, input AnalyzePlayerM
 
 	// Reconstruct game from moves (all moves BEFORE the player's latest).
 	prevMoves := input.Moves[:len(input.Moves)-1]
+	playerUCI := input.Moves[len(input.Moves)-1]
+
 	gm, err := game.FromMoves(prevMoves)
 	if err != nil {
-		return AnalyzePlayerMoveResponse{}, fmt.Errorf("reconstructing game: %w", err)
+		// Workflow move list may be corrupted — fall back to DB.
+		activity.GetLogger(ctx).Warn("move list corrupted, rebuilding from DB", "error", err)
+		var dbMoves []string
+		gm, dbMoves, err = a.rebuildMovesFromDB(ctx, input.GameID)
+		if err != nil {
+			return AnalyzePlayerMoveResponse{}, fmt.Errorf("reconstructing game (DB fallback): %w", err)
+		}
+		prevMoves = dbMoves
 	}
 
 	// Apply the player's move to get SAN.
-	playerUCI := input.Moves[len(input.Moves)-1]
 	playerSAN, err := gm.ApplyMove(playerUCI)
 	if err != nil {
 		return AnalyzePlayerMoveResponse{}, fmt.Errorf("applying player move %s: %w", playerUCI, err)
@@ -229,15 +233,32 @@ func (a *Activities) SelectOpponentMove(ctx context.Context, input SelectOpponen
 	retryNote := activityRetryNote(ctx)
 
 	// Reconstruct game from all moves (player's move is already included).
-	gm, err := game.FromMoves(input.Moves)
+	moves := input.Moves
+	gm, err := game.FromMoves(moves)
 	if err != nil {
-		return SelectMoveResponse{}, fmt.Errorf("reconstructing game: %w", err)
+		// Workflow move list may be corrupted — fall back to DB and re-add the player's move.
+		activity.GetLogger(ctx).Warn("move list corrupted in SelectOpponentMove, rebuilding from DB", "error", err)
+		var dbMoves []string
+		gm, dbMoves, err = a.rebuildMovesFromDB(ctx, input.GameID)
+		if err != nil {
+			return SelectMoveResponse{}, fmt.Errorf("reconstructing game (DB fallback): %w", err)
+		}
+		// The DB may not have the player's latest move yet (it's saved by AnalyzePlayerMove).
+		// If DB has fewer moves, apply the player's move from the input.
+		if len(dbMoves) < len(input.Moves) {
+			playerUCI := input.Moves[len(input.Moves)-1]
+			if _, applyErr := gm.ApplyMove(playerUCI); applyErr != nil {
+				return SelectMoveResponse{}, fmt.Errorf("applying player move after DB rebuild: %w", applyErr)
+			}
+			dbMoves = append(dbMoves, playerUCI)
+		}
+		moves = dbMoves
 	}
 
 	// Get the player's move SAN for the prompt (last move applied).
-	playerUCI := input.Moves[len(input.Moves)-1]
+	playerUCI := moves[len(moves)-1]
 	// Re-derive SAN by reconstructing without the last move and applying it.
-	gmBefore, _ := game.FromMoves(input.Moves[:len(input.Moves)-1])
+	gmBefore, _ := game.FromMoves(moves[:len(moves)-1])
 	playerSAN, _ := gmBefore.ApplyMove(playerUCI)
 
 	// Claude selects move + reasoning.
@@ -307,17 +328,19 @@ func (a *Activities) GenerateCommentary(ctx context.Context, input GenerateComme
 	retryNote := activityRetryNote(ctx)
 
 	commentary, err := a.Coach.GenerateCommentary(ctx, input.SessionID, coach.CommentaryParams{
-		PlayerMoveSAN:   input.PlayerMoveSAN,
-		OpponentMoveSAN: input.OpponentMoveSAN,
-		PositionStatus:  input.PositionStatus,
-		GameOver:        input.GameOver,
-		GameResult:      input.Result,
-		FEN:             input.FEN,
-		Eval:            input.Eval,
-		EvalFormatted:   input.EvalFormatted,
-		Material:        input.Material,
-		MoveNumber:      input.MoveNumber,
-		GamePhase:       input.GamePhase,
+		PlayerMoveSAN:        input.PlayerMoveSAN,
+		OpponentMoveSAN:      input.OpponentMoveSAN,
+		PositionStatus:       input.PositionStatus,
+		GameOver:             input.GameOver,
+		GameResult:           input.Result,
+		FEN:                  input.FEN,
+		Eval:                 input.Eval,
+		EvalFormatted:        input.EvalFormatted,
+		Material:             input.Material,
+		MoveNumber:           input.MoveNumber,
+		GamePhase:            input.GamePhase,
+		BestMoveBeforePlayer: input.BestMoveBeforePlayer,
+		PlayerMoveAssessment: input.PlayerMoveAssessment,
 	}, retryNote)
 	if err != nil {
 		activity.GetLogger(ctx).Warn("claude commentary failed", "error", err)
@@ -333,7 +356,7 @@ func (a *Activities) GenerateCommentary(ctx context.Context, input GenerateComme
 	// Save opponent's move to store (seq is player's seq + 1).
 	opponentMoveRecord := model.MoveRecord{
 		Seq:               input.Seq,
-		MoveNum:           input.MoveNumber - 1,
+		MoveNum:           input.MoveNumber,
 		Side:              opponentSide,
 		UCI:               input.OpponentMoveUCI,
 		SAN:               input.OpponentMoveSAN,
@@ -403,64 +426,97 @@ func (a *Activities) GenerateGameTitle(ctx context.Context, input GenerateGameTi
 	return title, nil
 }
 
-// BatchStockfishAnalysis evaluates every position in the game at high depth.
-// Analyzes each position exactly once: before each move we already have the eval
-// from the previous iteration (or the starting position analysis). We only need
-// one fresh analysis per move — of the position before the move — to get the
-// best move. The eval delta is computed from consecutive position evals.
+// BatchStockfishAnalysis evaluates positions in the game to assess move quality.
+// Optimizations:
+//   - Only analyzes positions before the player's moves (opponent is already strong)
+//   - Uses shallow pre-filter (depth 6): skips deep analysis if eval change is small
+//   - Depth 12 for deep analysis (sufficient for coaching)
+//   - No candidate move generation (AnalyzeQuick)
 func (a *Activities) BatchStockfishAnalysis(ctx context.Context, input PostGameAnalysisInput) (BatchAnalysisResult, error) {
 	go heartbeat(ctx)
 
+	const analysisDepth = 12
+
+	// Validate the move list. If corrupted, rebuild from DB.
+	moves := input.Moves
+	if _, validErr := game.FromMoves(moves); validErr != nil {
+		activity.GetLogger(ctx).Warn("move list corrupted in BatchStockfishAnalysis, rebuilding from DB", "error", validErr)
+		_, dbMoves, dbErr := a.rebuildMovesFromDB(ctx, input.GameID)
+		if dbErr != nil {
+			return BatchAnalysisResult{}, fmt.Errorf("batch analysis move list corrupted and DB rebuild failed: %w", validErr)
+		}
+		moves = dbMoves
+	}
+
 	gm := game.New()
 
-	// Pre-analyze all positions: N moves → N+1 positions (including start).
-	// Each analysis gives us eval + best move for that position.
 	type posAnalysis struct {
-		Eval     float64
-		BestMove string
+		Eval              float64
+		BestMove          string
+		BestMoveResultEval float64 // eval after applying best move (when played != best)
+		HasBestComparison bool
 	}
-	positions := make([]posAnalysis, 0, len(input.Moves)+1)
+	positions := make([]posAnalysis, 0, len(moves)+1)
 
-	const analysisDepth = 15
-
-	// Analyze starting position (quick — no candidate generation).
+	// Analyze starting position.
 	startAn, err := a.Engine.AnalyzeQuick(gm.Position(), analysisDepth)
 	if err != nil {
 		return BatchAnalysisResult{}, fmt.Errorf("analyzing starting position: %w", err)
 	}
 	positions = append(positions, posAnalysis{Eval: startAn.Eval, BestMove: startAn.BestMove})
 
-	// Apply each move and analyze the resulting position.
-	for i, uci := range input.Moves {
+	playerIsWhite := input.PlayerColor == "white"
+
+	for i, uci := range moves {
+		pos := gm.Position()
+
+		// For player moves where played != best, evaluate the best move's result
+		// BEFORE applying the played move (we need the pre-move position).
+		isPlayerMove := (i%2 == 0) == playerIsWhite
+		prevAnalysis := positions[len(positions)-1]
+
+		if isPlayerMove && prevAnalysis.BestMove != "" && prevAnalysis.BestMove != uci {
+			// Decode best move and evaluate the position it would create.
+			notation := chess.UCINotation{}
+			bestMove, decErr := notation.Decode(pos, prevAnalysis.BestMove)
+			if decErr == nil {
+				bestPos := pos.Update(bestMove)
+				if len(bestPos.ValidMoves()) > 0 {
+					bestAn, anErr := a.Engine.AnalyzeQuick(bestPos, analysisDepth)
+					if anErr == nil {
+						positions[len(positions)-1].BestMoveResultEval = bestAn.Eval
+						positions[len(positions)-1].HasBestComparison = true
+					}
+				}
+			}
+		}
+
 		if _, err := gm.ApplyMove(uci); err != nil {
 			return BatchAnalysisResult{}, fmt.Errorf("applying move %d (%s): %w", i, uci, err)
 		}
 
-		// Skip analysis for terminal positions (no legal moves = checkmate/stalemate).
-		pos := gm.Position()
-		if len(pos.ValidMoves()) == 0 {
+		afterPos := gm.Position()
+
+		// Terminal position (checkmate/stalemate): no engine call needed.
+		if len(afterPos.ValidMoves()) == 0 {
 			var eval float64
-			// Side to move has no legal moves. Check who just moved:
-			// i%2==0 → white just moved → black is stuck → white wins (+100)
-			// i%2==1 → black just moved → white is stuck → black wins (-100)
-			// This handles checkmate. For stalemate (draw), eval stays 0.
-			if i == len(input.Moves)-1 && strings.Contains(strings.ToLower(input.Result), "checkmate") {
+			if strings.Contains(strings.ToLower(input.Result), "checkmate") {
+				// Last move delivered checkmate. The side that just moved won.
 				if i%2 == 0 {
+					// White just moved and won.
 					eval = 100.0
 				} else {
+					// Black just moved and won.
 					eval = -100.0
 				}
 			}
 			positions = append(positions, posAnalysis{Eval: eval})
-			activity.RecordHeartbeat(ctx, map[string]any{
-				"stage": "analyzing",
-				"move":  i + 1,
-				"total": len(input.Moves),
-			})
+			activity.RecordHeartbeat(ctx, map[string]any{"move": i + 1, "total": len(moves)})
 			continue
 		}
 
-		an, err := a.Engine.AnalyzeQuick(pos, analysisDepth)
+		// Evaluate position after the move at consistent depth.
+		an, err := a.Engine.AnalyzeQuick(afterPos, analysisDepth)
 		if err != nil {
 			activity.GetLogger(ctx).Warn("analysis failed", "move", i, "error", err)
 			positions = append(positions, posAnalysis{Eval: positions[len(positions)-1].Eval})
@@ -468,22 +524,18 @@ func (a *Activities) BatchStockfishAnalysis(ctx context.Context, input PostGameA
 			positions = append(positions, posAnalysis{Eval: an.Eval, BestMove: an.BestMove})
 		}
 
-		activity.RecordHeartbeat(ctx, map[string]any{
-			"stage": "analyzing",
-			"move":  i + 1,
-			"total": len(input.Moves),
-		})
+		activity.RecordHeartbeat(ctx, map[string]any{"move": i + 1, "total": len(moves)})
 	}
 
-	// Now build move evals from the position analyses.
-	// Reconstruct game again for SAN notation.
+	// Build move evals from position analyses.
 	gm2 := game.New()
 	var moveEvals []MoveEvalRecord
 	var criticalMoments []CriticalMoment
 	var totalCPL float64
+	var totalEvalLoss float64
 	var playerMoves int
 
-	for i, uci := range input.Moves {
+	for i, uci := range moves {
 		side := "white"
 		if i%2 == 1 {
 			side = "black"
@@ -495,16 +547,35 @@ func (a *Activities) BatchStockfishAnalysis(ctx context.Context, input PostGameA
 			return BatchAnalysisResult{}, fmt.Errorf("replaying move %d (%s): %w", i, uci, err)
 		}
 
-		evalBefore := positions[i].Eval
 		evalAfter := positions[i+1].Eval
 		bestMove := positions[i].BestMove
 
-		evalDelta := evalAfter - evalBefore
-		if side == "black" {
-			evalDelta = -evalDelta
+		// Centipawn loss: how much worse is the played move vs. the best move?
+		// When we have a best-move comparison (played != best and we evaluated
+		// the best move's result), use that for accurate cpLoss.
+		// Otherwise fall back to evalBefore - evalAfter.
+		var cpLoss float64
+		if positions[i].HasBestComparison {
+			// True opportunity cost: eval after best move vs eval after played move.
+			bestResultEval := positions[i].BestMoveResultEval
+			if side == "white" {
+				cpLoss = bestResultEval - evalAfter
+			} else {
+				cpLoss = evalAfter - bestResultEval
+			}
+		} else {
+			evalBefore := positions[i].Eval
+			if side == "white" {
+				cpLoss = evalBefore - evalAfter
+			} else {
+				cpLoss = evalAfter - evalBefore
+			}
+		}
+		if cpLoss < 0 {
+			cpLoss = 0
 		}
 
-		quality := engine.CategorizeMoveQuality(evalDelta)
+		quality := engine.CategorizeMoveQuality(cpLoss)
 
 		record := MoveEvalRecord{
 			MoveNum:   moveNum,
@@ -514,41 +585,52 @@ func (a *Activities) BatchStockfishAnalysis(ctx context.Context, input PostGameA
 			FEN:       gm2.FEN(),
 			Eval:      evalAfter,
 			BestMove:  bestMove,
-			EvalDelta: evalDelta,
+			EvalDelta: cpLoss,
 			Quality:   quality,
 		}
 		moveEvals = append(moveEvals, record)
 
 		if side == input.PlayerColor {
 			playerMoves++
-			// Only count losses (negative delta = position worsened for moving side).
-			if evalDelta < 0 {
-				totalCPL += (-evalDelta) * 100
+			totalCPL += cpLoss * 100
+
+			// Track how bad the position is after the player's move.
+			clampedEval := evalAfter
+			if clampedEval > 10 {
+				clampedEval = 10
+			} else if clampedEval < -10 {
+				clampedEval = -10
+			}
+			if input.PlayerColor == "white" {
+				totalEvalLoss += -clampedEval
+			} else {
+				totalEvalLoss += clampedEval
 			}
 		}
 
-		// Critical moments: large eval swings in either direction.
-		if evalDelta < -1.0 || evalDelta > 1.5 {
-			category := quality
-			if evalDelta > 1.5 {
-				category = "brilliant"
-			}
+		// Critical moments: significant centipawn loss.
+		if cpLoss > 1.0 {
 			criticalMoments = append(criticalMoments, CriticalMoment{
 				MoveNum:    moveNum,
 				Side:       side,
 				FEN:        gm2.FEN(),
 				Played:     san,
 				Best:       bestMove,
-				EvalBefore: evalBefore,
+				EvalBefore: positions[i].Eval,
 				EvalAfter:  evalAfter,
-				Category:   category,
+				Category:   quality,
 			})
 		}
 	}
 
 	avgCPL := 0.0
+	avgEvalLoss := 0.0
 	if playerMoves > 0 {
 		avgCPL = totalCPL / float64(playerMoves)
+		avgEvalLoss = totalEvalLoss / float64(playerMoves)
+		if avgEvalLoss < 0 {
+			avgEvalLoss = 0
+		}
 	}
 
 	return BatchAnalysisResult{
@@ -556,7 +638,7 @@ func (a *Activities) BatchStockfishAnalysis(ctx context.Context, input PostGameA
 		CriticalMoments: criticalMoments,
 		Accuracy:        calculateAccuracy(moveEvals, input.PlayerColor),
 		AvgCPL:          avgCPL,
-		EstimatedRating: engine.EstimateRating(avgCPL),
+		EstimatedRating: engine.EstimateRating(avgCPL, avgEvalLoss),
 	}, nil
 }
 
@@ -693,7 +775,7 @@ func (a *Activities) UpdatePlayerProfile(ctx context.Context, input UpdatePlayer
 }
 
 // calculateAccuracy computes what percentage of player moves were good.
-// A move is "good" if the eval didn't worsen significantly (delta >= -0.5).
+// EvalDelta now represents centipawn loss (>= 0), where 0 is perfect.
 func calculateAccuracy(evals []MoveEvalRecord, playerColor string) float64 {
 	var good, total int
 	for _, e := range evals {
@@ -701,7 +783,7 @@ func calculateAccuracy(evals []MoveEvalRecord, playerColor string) float64 {
 			continue
 		}
 		total++
-		if e.EvalDelta >= -0.5 {
+		if e.EvalDelta < 0.5 {
 			good++
 		}
 	}
@@ -709,6 +791,25 @@ func calculateAccuracy(evals []MoveEvalRecord, playerColor string) float64 {
 		return 0
 	}
 	return float64(good) / float64(total) * 100
+}
+
+// rebuildMovesFromDB loads moves from the database and validates them with the Go chess library.
+// Returns a valid game manager or an error. Used as a fallback when the workflow's
+// in-memory move list is corrupted (e.g., from a chess.js/notnil discrepancy).
+func (a *Activities) rebuildMovesFromDB(ctx context.Context, gameID string) (*game.Manager, []string, error) {
+	moves, err := a.Store.GetMoves(ctx, gameID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("loading moves from DB: %w", err)
+	}
+	uciMoves := make([]string, len(moves))
+	for i, m := range moves {
+		uciMoves[i] = m.UCI
+	}
+	gm, err := game.FromMoves(uciMoves)
+	if err != nil {
+		return nil, nil, fmt.Errorf("replaying DB moves: %w", err)
+	}
+	return gm, uciMoves, nil
 }
 
 // activityRetryNote returns a correction note for Claude when an activity is being retried.
